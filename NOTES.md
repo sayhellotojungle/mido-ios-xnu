@@ -558,6 +558,17 @@ dyld_cache_format.h): main `dyld_shared_cache_arm64` (393 KiB, 1 mapping
 * CI runs from the fork `sayhellotojungle/mido-ios-xnu` (the machine's GitHub
   credential has pull-only rights on `Caiyutaojing0721/mido-ios-xnu`); kernel is
   fetched from the fork's `ci-latest` branch, no artifact login needed.
+* v1 of 0146 failed the CI compile (`-Werror=implicit-function-declaration`):
+  the call sites inside `shared_region_check_np()` sat ABOVE the `static`
+  definitions. v2 (tip `2fe6d4f`) moves the three data definitions plus two
+  prototypes above the syscall; round-trip re-verified. `git apply --check`
+  cannot catch this class of error, only the compiler can.
+* The publish step verified "no kernel built" on the red run and left
+  ci-latest at the e17ac958 kernel, so a failed run can never poison the
+  branch we fetch from.
+* The step-6 guard (no mido patch may be skipped) now whitelists
+  0145-mido-log-pump.patch, whose truncation is known; everything else still
+  has to apply or the run is red.
 * Expected outcomes: either launchd gets past the header read (pre-map works),
   or the eMMC log names the exact step that failed (lookup/EOF/kr per file).
   Either result is a fact, not a photograph.
