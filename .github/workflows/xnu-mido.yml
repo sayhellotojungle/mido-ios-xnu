@@ -367,12 +367,38 @@ jobs:
           # are already on the macOS runner image - if any is not, the Build
           # step says so loudly instead of us pre-installing blindly)
           need=""
-          for t in jq cmake ninja; do command -v "$t" >/dev/null || need="$need $t"; done
+          for t in jq cmake ninja; do command -v "$t" >/dev/null || need="$need $t"
+          done
           [ -x /usr/local/bin/bash ] || need="$need bash"
           command -v gum >/dev/null || need="$need gum"
           echo "brew installing:${need:- nothing}"
-          # shellcheck disable=SC2086
-          if [ -n "$need" ]; then brew install $need; fi
+          # brew's bottle network (ghcr.io) occasionally stalls a runner for
+          # 20+ minutes.  Give it 4 minutes, then fall back; a stalled step is
+          # strictly worse than a fast, named failure.
+          if [ -n "$need" ]; then
+            # shellcheck disable=SC2086
+            ( brew install $need ) & BPID=$!
+            n=0
+            while kill -0 "$BPID" 2>/dev/null && [ "$n" -lt 240 ]; do
+              sleep 5; n=$((n + 5))
+            done
+            if kill -0 "$BPID" 2>/dev/null; then
+              echo "::warning::brew stalled 4 minutes; killing and falling back"
+              kill -9 "$BPID" 2>/dev/null
+              pkill -9 -f 'brew' 2>/dev/null || true
+            else
+              wait "$BPID" || { echo 'brew install failed'; exit 1; }
+            fi
+          fi
+          # gum fallback: static release binary (charmbracelet goreleaser)
+          if ! command -v gum >/dev/null; then
+            curl -fsSL -o /tmp/gum.tgz \
+              https://github.com/charmbracelet/gum/releases/download/v0.15.2/gum_0.15.2_Darwin_x86_64.tar.gz
+            tar -C /tmp -xzf /tmp/gum.tgz
+            sudo install "$(find /tmp -name gum -type f | head -1)" /usr/local/bin/gum
+          fi
+          # bash fallback: brew stalled with no /usr/local/bin/bash => fail loud
+          [ -x /usr/local/bin/bash ] || { echo 'bash 4+ unavailable and brew stalled'; exit 1; }
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
