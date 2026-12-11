@@ -1,8 +1,23 @@
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 2525c60..46dae3b 100644
+index 2525c60..042ec0d 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -2124,6 +2124,18 @@ shared_region_check_np(
+@@ -2051,6 +2051,14 @@ SYSCTL_INT(_vm, OID_AUTO, shared_region_trace_level, CTLFLAG_RW | CTLFLAG_LOCKED
+     &shared_region_trace_level, 0, "");
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_version, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &shared_region_version, 0, "");
++/* MIDO 0146: defined below; declared here because shared_region_check_np()
++ * is the first user of the pre-map hook. */
++static int mido_sr_premap_wanted = -1;
++static int mido_sr_premap_tried = 0;
++static int mido_sr_np_null_prints = 0;
++static int mido_sr_premap_enabled(void);
++static int mido_sr_premap(struct proc *p, struct vm_shared_region *shared_region);
++
+ SYSCTL_INT(_vm, OID_AUTO, shared_region_persistence, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &shared_region_persistence, 0, "");
+ 
+@@ -2124,6 +2132,18 @@ shared_region_check_np(
  		} else {
  			/* retrieve address of its first mapping... */
  			kr = vm_shared_region_start_address(shared_region, &start_address, task);
@@ -21,7 +36,7 @@ index 2525c60..46dae3b 100644
  			if (kr != KERN_SUCCESS) {
  				SHARED_REGION_TRACE_ERROR(("shared_region: %p [%d(%s)] "
  				    "check_np(0x%llx) "
-@@ -2170,6 +2182,10 @@ shared_region_check_np(
+@@ -2170,6 +2190,10 @@ shared_region_check_np(
  		vm_shared_region_deallocate(shared_region);
  	} else {
  		/* no shared region ! */
@@ -32,7 +47,7 @@ index 2525c60..46dae3b 100644
  		error = EINVAL;
  	}
  
-@@ -2245,6 +2261,280 @@ mido_sr_slide(void)
+@@ -2245,6 +2269,276 @@ mido_sr_slide(void)
  	return mido_sr_slide_forced;
  }
  
@@ -78,10 +93,6 @@ index 2525c60..46dae3b 100644
 +#define MIDO_SC_SUB_SZ   56            /* sizeof dyld_subcache_entry     */
 +#define MIDO_SC_MAX_FILES    64
 +#define MIDO_SC_MAX_MAPPINGS 256
-+
-+static int mido_sr_premap_wanted = -1;
-+static int mido_sr_premap_tried = 0;
-+static int mido_sr_np_null_prints = 0;
 +
 +static int
 +mido_sr_premap_enabled(void)
@@ -313,7 +324,7 @@ index 2525c60..46dae3b 100644
  /*
   * Setup part of _shared_region_map_and_slide().
   * It had to be broken out of _shared_region_map_and_slide() to
-@@ -2278,6 +2568,8 @@ shared_region_map_and_slide_setup(
+@@ -2278,6 +2572,8 @@ shared_region_map_and_slide_setup(
  		("shared_region: %p [%d(%s)] -> map\n",
  		(void *)VM_KERNEL_ADDRPERM(current_thread()),
  		proc_getpid(p), p->p_comm));
