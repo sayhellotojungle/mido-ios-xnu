@@ -1,12 +1,14 @@
+From: jungle <jungle@localhost>
+Subject: [PATCH] mido: replay the previous boot log at startup
+
 diff --git a/bsd/dev/mido_sdhci.c b/bsd/dev/mido_sdhci.c
-index 0370d1e..e4fb7f9 100644
+index 877dc9b..88963f5 100644
 --- a/bsd/dev/mido_sdhci.c
 +++ b/bsd/dev/mido_sdhci.c
-@@ -3273,6 +3273,66 @@ extern char *sweet_log_ring_base(void);         /* bsd/dev/sweet_ufs.c */
- extern uint64_t sweet_log_bytes(void);          /* bsd/dev/sweet_ufs.c */
- 
- static uint64_t mido_log_flushed;
-+
+@@ -3266,6 +3266,64 @@ struct mido_log_header {
+ 	uint64_t total;
+ 	uint64_t seq;
+ };
 +/*
 + * Boot-arg `mido_log_replay=N': print the last ~N lines of the PREVIOUS
 + * boot's console (as the pump left it on SYSTEM) right after this boot's
@@ -65,11 +67,10 @@ index 0370d1e..e4fb7f9 100644
 +	    (unsigned long long) h.seq, (unsigned long long) h.total, tail);
 +	printf("%.*s\n", (int) tail, buf);
 +}
-+
- static uint32_t mido_log_seq;
  
- void mido_log_pump(uint64_t total);
-@@ -3445,6 +3505,7 @@ mido_sdhci_init(void)
+ extern char *sweet_log_ring_base(void);         /* bsd/dev/sweet_ufs.c */
+ extern uint64_t sweet_log_bytes(void);          /* bsd/dev/sweet_ufs.c */
+@@ -3457,6 +3515,7 @@ mido_sdhci_init(void)
  	    se.part, (unsigned long long)se.first_block,
  	    (unsigned long long)(se.nblocks * SDHCI_BLOCK >> 20),
  	    se.writable ? "writable (emmcrw=1)" : "read-only");
