@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/mido_sdhci.c b/bsd/dev/mido_sdhci.c
+index 0370d1e..e4fb7f9 100644
+--- a/bsd/dev/mido_sdhci.c
++++ b/bsd/dev/mido_sdhci.c
+@@ -3273,6 +3273,66 @@ extern char *sweet_log_ring_base(void);         /* bsd/dev/sweet_ufs.c */
+ extern uint64_t sweet_log_bytes(void);          /* bsd/dev/sweet_ufs.c */
+ 
+ static uint64_t mido_log_flushed;
++
++/*
++ * Boot-arg `mido_log_replay=N': print the last ~N lines of the PREVIOUS
++ * boot's console (as the pump left it on SYSTEM) right after this boot's
++ * SDHCI came up.  A silent hang then still shows its last words on the
++ * panel, because fbcon mirrors the console.  Read-only: nothing here
++ * touches the card, so it is safe with the pump enabled or disabled.
++ */
++static void
++mido_log_replay(void)
++{
++	struct mido_log_header h;
++	static char buf[8192];
++	uint64_t base;
++	uint32_t n = 0, rsize, tail, avail, start, sec, count, i;
++	char *c;
++
++	PE_parse_boot_argn("mido_log_replay", &n, sizeof(n));
++	if (n == 0) {
++		return;
++	}
++	base = se.sys_first_block;
++	if (base == 0 || mido_sdhci_read_blocks(base, 1, &h) != 0 ||
++	    bcmp(h.magic, "MIDOLOG", 7) != 0 || h.size == 0) {
++		printf("MIDO REPLAY: no previous log on SYSTEM\n");
++		return;
++	}
++	rsize = h.size;
++	avail = (h.total < (uint64_t) rsize) ? (uint32_t) h.total : rsize;
++	tail = n * 128;
++	if (tail > sizeof(buf) - MIDO_LOG_BLOCK) {
++		tail = sizeof(buf) - MIDO_LOG_BLOCK;
++	}
++	if (tail > avail) {
++		tail = avail;
++	}
++	start = (uint32_t) ((h.total + rsize - tail) % rsize);
++	if (start + tail > rsize) {
++		tail = rsize - start;     /* clipped at the wrap; newest part kept */
++	}
++	sec = start / MIDO_LOG_BLOCK;
++	count = (tail + MIDO_LOG_BLOCK - 1) / MIDO_LOG_BLOCK;
++	for (i = 0; i < count; i++) {
++		if (mido_sdhci_read_blocks(base + 1 + sec + i, 1,
++		    buf + i * MIDO_LOG_BLOCK) != 0) {
++			printf("MIDO REPLAY: read failed at ring block %u\n",
++			    sec + i);
++			return;
++		}
++	}
++	for (c = buf; c < buf + tail; c++) {
++		if (*c == '\0') {
++			*c = ' ';               /* embedded holes must not eat the line */
++		}
++	}
++	printf("MIDO REPLAY: prev boot seq=%llu total=%llu, last %u bytes follow\n",
++	    (unsigned long long) h.seq, (unsigned long long) h.total, tail);
++	printf("%.*s\n", (int) tail, buf);
++}
++
+ static uint32_t mido_log_seq;
+ 
+ void mido_log_pump(uint64_t total);
+@@ -3445,6 +3505,7 @@ mido_sdhci_init(void)
+ 	    se.part, (unsigned long long)se.first_block,
+ 	    (unsigned long long)(se.nblocks * SDHCI_BLOCK >> 20),
+ 	    se.writable ? "writable (emmcrw=1)" : "read-only");
++	mido_log_replay();
+ 	mido_log_start();
+ 	return 0;
+ }
