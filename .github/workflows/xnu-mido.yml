@@ -318,6 +318,15 @@ jobs:
           # path, check_np's "no shared region" answer, and arrival at 536.
           cp xnu/patches-mido/0146-*.patch dxb/patches/ 2>/dev/null || true
           cp xnu/patches-mido/0147-*.patch dxb/patches/ 2>/dev/null || true
+          # Safety net since 0148: the hand-maintained whitelist above kept
+          # new patches from ever reaching the build (0148 compiled green
+          # because it was simply absent).  Copy everything, except the
+          # manually applied 0094; "Every mido patch must arrive" below fails
+          # the run if a patch is not in dxb/patches.
+          for p in xnu/patches-mido/*.patch; do
+            case "$(basename "$p")" in 0094-*) continue ;; esac
+            cp "$p" dxb/patches/
+          done
           # The ARMv8.0 baseline lives in xnu/patches/0004-*, which is the patch
           # that creates MACHINE_FLAGS_ARM64_SWEET in the first place.  Doing it
           # here with a later patch did not work: dxb only warns when a patch
@@ -427,6 +436,14 @@ jobs:
         if: always()
         run: |
           test -f dxb/build.log || { echo "no build log"; exit 0; }
+          miss=0
+          for p in xnu/patches-mido/*.patch; do
+            b=$(basename "$p")
+            case "$b" in 0094-*) continue ;; esac
+            test -f "dxb/patches/$b" \
+              || { echo "::error::$b never reached dxb/patches"; miss=1; }
+          done
+          [ "$miss" = 0 ] || exit 1
           if grep -E "Skipping patch .*/(009[4-9]|01[0-9]{2})-[^ ]*\.patch" dxb/build.log \
              | grep -v '/0145-mido-log-pump.patch'; then
             echo "::error::dxb skipped a mido patch; the kernel is not what this tree says it is"
