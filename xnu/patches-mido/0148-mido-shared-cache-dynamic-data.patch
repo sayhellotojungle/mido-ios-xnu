@@ -1,0 +1,97 @@
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2306,6 +2306,9 @@
+ #define MIDO_SC_O_MAPARR 0x10          /* u32 mappingOffset       */
+ #define MIDO_SC_O_MAPCNT 0x14          /* u32 mappingCount        */
+ #define MIDO_SC_O_SUBARR 0x188         /* u32 subCacheArrayOffset */
++#define MIDO_SC_O_CSOFF  0x28          /* u64 codeSignatureOffset   */
++#define MIDO_SC_O_DYNVM  0x1F0         /* u64 dynamicDataOffset     */
++#define MIDO_SC_O_DYNSZ  0x1F8         /* u64 dynamicDataMaxSize    */
+ #define MIDO_SC_O_SUBCNT 0x18C         /* u32 subCacheArrayCount  */
+ #define MIDO_SC_MAP_SZ   32            /* sizeof dyld_cache_mapping_info */
+ #define MIDO_SC_SUB_SZ   56            /* sizeof dyld_subcache_entry     */
+@@ -2355,6 +2358,18 @@
+ 	return v;
+ }
+ 
++static void
++mido_sc_put64(char *b, int off, uint64_t v)
++{
++	bcopy(&v, b + off, 8);
++}
++
++static void
++mido_sc_put32(char *b, int off, uint32_t v)
++{
++	bcopy(&v, b + off, 4);
++}
++
+ static int
+ mido_sr_premap(struct proc *p, struct vm_shared_region *shared_region)
+ {
+@@ -2368,7 +2383,9 @@
+ 	kern_return_t                         kr;
+ 	uint32_t                              sub_off, sub_cnt;
+ 	int                                   nfiles = 0, total_maps = 0, midx = 0;
+-	int                                   i, j, error;
++	int                                   i, j, error, dyn_ok = 0;
++	uint64_t                              dyn_vm = 0, dyn_sz = 0, cs_off = 0;
++	off_t                                 fsz0 = 0;
+ 
+ 	mido_sr_premap_tried = 1;       /* one attempt per boot, whatever happens */
+ 
+@@ -2391,6 +2408,9 @@
+ 	map_cnt[nfiles] = mido_sc_u32(hdr, MIDO_SC_O_MAPCNT);
+ 	sub_off = mido_sc_u32(hdr, MIDO_SC_O_SUBARR);
+ 	sub_cnt = mido_sc_u32(hdr, MIDO_SC_O_SUBCNT);
++	dyn_vm = mido_sc_u64(hdr, MIDO_SC_O_DYNVM);
++	dyn_sz = mido_sc_u64(hdr, MIDO_SC_O_DYNSZ);
++	cs_off = mido_sc_u64(hdr, MIDO_SC_O_CSOFF);
+ 	total_maps += (int)map_cnt[nfiles];
+ 	nfiles++;
+ 	printf("MIDO SR: premap: base cache %u mappings + %u subcaches\n",
+@@ -2403,6 +2423,26 @@
+ 		goto out_drop;
+ 	}
+ 
++	/*
++	 * dyld's reuse path (SharedCacheRuntime.cpp reuseExistingCache)
++	 * reads the "dynamic data" region at base + dynamicDataOffset,
++	 * right past the last file mapping.  dyld itself supplies that
++	 * page to the mapping syscall; since we pre-map, we supply it
++	 * here: the base file's code-signature tail, which no cache
++	 * mapping covers, filed at VM sharedRegionStart +
++	 * dynamicDataOffset (sharedRegionStart == our fixed base).
++	 * Contents are the cs blob rather than the dynamic magic, so
++	 * dyld prints "does not contain dynamic config data" and
++	 * carries on: reads succeed instead of faulting.
++	 */
++	if (dyn_vm != 0 && dyn_sz != 0 &&
++	    map_cnt[0] < MIDO_SC_MAX_MAPPINGS &&
++	    vnode_size(vps[0], &fsz0, vfs_context_current()) == 0 &&
++	    cs_off + (off_t)dyn_sz <= fsz0) {
++		dyn_ok = 1;
++		total_maps++;
++	}
++
+ 	/* every split-cache file, by the exact suffix its entry stores */
+ 	for (i = 0; i < (int)sub_cnt; i++) {
+ 		char sub[MIDO_SC_SUB_SZ];
+@@ -2465,6 +2505,17 @@
+ 				goto out_drop;
+ 			}
+ 		}
++		if (i == 0 && dyn_ok) {
++			char *se = arr + (map_cnt[0] * MIDO_SC_MAP_SZ);
++			mido_sc_put64(se, 0, 0x180000000ULL + dyn_vm);
++			mido_sc_put64(se, 8, dyn_sz);
++			mido_sc_put64(se, 16, cs_off);
++			mido_sc_put32(se, 24, VM_PROT_READ);
++			mido_sc_put32(se, 28, VM_PROT_READ);
++			map_cnt[0]++;
++			printf("MIDO SR: premap: dynamic data region at %#llx size %#llx\n",
++			    (u_int64_t)(0x180000000ULL + dyn_vm), (u_int64_t)dyn_sz);
++		}
+ 		for (j = 0; j < (int)map_cnt[i]; j++) {
+ 			char *e = arr + (j * MIDO_SC_MAP_SZ);
+ 			fm = &maps[midx];

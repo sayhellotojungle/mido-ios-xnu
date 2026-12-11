@@ -583,6 +583,116 @@ binary yet.
 * The step-6 guard (no mido patch may be skipped) now whitelists
   0145-mido-log-pump.patch, whose truncation is known; everything else still
   has to apply or the run is red.
+
+### v19 phone round: outcome and what it proved (2026-12-11)
+`fastboot boot` accepted v19 (OKAY, 0.5 s) and the device then vanished from
+USB entirely; the panel never changed from the fastboot page (not even the
+early color bands/P-markers that v16..v18 always showed). User force-powered
+off after ~3 minutes; device re-entered fastboot fine.
+Log pull channels, measured: lk fastboot has no `fetch`/`dump` (getvar
+partition-list also empty), and every twrp-*.img on disk is a saved HTML
+page (magic `<!doctyp`) - this board has never had a working recovery
+channel. The only ways off the device are the panel itself, or the new
+in-kernel replay.
+Leading suspect for the frozen screen: `fbconhalt=PANIC` matching the
+kernel's own early echo of the boot-args (which literally contain
+"fbconhalt=PANIC"), so 0120 froze the panel before its first draw while the
+kernel itself kept running - its 0146 prints would then sit in the SYSTEM
+ring, written by the then-enabled pump. The pump is the secondary suspect:
+it can explain a hang, but not a screen that never drew anything.
+Patch 0147 (`xnu/patches-mido/0147-mido-boot-log-replay.patch`, tip 64be581)
+reads the MIDOLOG header + the last N*128 bytes read-only right after SDHCI
+init and prints them, so the panel replays the PREVIOUS boot; v20 boots with
+`mido_log=0` (pump off, protects the v19 ring) + `mido_log_replay=64`,
+drops fbconhalt entirely, keeps midosc=1. Expected panel: v19's last words,
+then v20's own premap verdict.
+
+### Two-trees trap (found while shipping 0147, fixed in tip 78db790)
+The local /opt/build tree and the CI tree are NOT identical around the pump:
+the local mido_sdhci.c carries the never-published sync-pump rewrite (whose
+increment is the corrupt 0145, which CI has always skipped), while the CI
+tree therefore still has 0143's threaded pump there. 0147 v1 was authored
+against the local state and got `patch does not apply` from CI. Since run
+48727540046 we have the authoritative artifact: `xnu-buildtree-mido` is
+extracted at /opt/build/citree (xnu/, build/, fakeroot/); any patch touching
+files with local drift must be generated and `git apply`-verified against
+that copy. Same artifact also contains EXPORT_HDRS + generated Makefiles, so
+single-file compile checks (tools/xnu-cc.py style) can run locally from now
+on. The threaded pump in the shipped kernels does honor `mido_log=0`, so the
+v20 plan (pump off, replay reads the untouched v19 ring) is unchanged.
+
+### v19..v20c phone rounds: the new kernels never draw anything (2026-12-11)
+Observed on device: v19 (0146-only kernel, pump+halt args), v20 (pump off),
+v20b (pump on) all left the panel on the fastboot page (the one "black"
+observation was probably just the backlight timing out over the fastboot
+frame). Control round: re-booting the real v18 image today draws the full
+panic screen again -> the panel path is healthy; the failure belongs to the
+new binaries, not the boot args: v20c paired the 0146+0147 kernel with the
+byte-exact v18 command line (extracted from the v18 image) and still drew
+nothing. Physical layout was ruled out by parsing both payload headers: same
+phys_base/entry, only __DATA +2 pages and everything above shifted +0x4000,
+far below every reservation. Candidate causes: (a) something in 0146's
+code/data breaking early boot, or (b) CI environment drift - the macOS
+runner (Xcode) updated between the 12-10 v18 build and today, changing
+codegen for the whole kernel. A control rebuild of untouched e17ac958 (run
+48739063985, tag ctl-v18) separates them: no panel today => pin the
+toolchain and blame the environment; panel today => bisect 0146 itself
+(vm_unix-only vs vm_shared_region-only builds).
+
+### The real poison: the rebuilt shim loader in every new-pipeline image (2026-12-11, late)
+The ctl-v18 run rebuilt the untouched 12-10 source today (step-6 red as
+expected, kernel published). Byte forensics then killed BOTH remaining
+theories: `kernel-ctl.sweet` vs the working 11-16 `kernel.development.sweet`
+are IDENTICAL in every executable segment (diff = 621,880 B inside __CTF
+debug types + 2 B header string; same ld 954.16.0), and the v18 vs v21ctl
+payloads differ in exactly 16 B - the check_np success stub @0xfffffff007863d6c
+itself (P1/P2 were reverts to untouched bytes). ADT byte-identical, DTB
+identical, cmdline identical. What DID change, in every image built by the
+new build_v20.sh pipeline: sec1, the 9.7 KiB `Image.gz` SHIM loader that runs
+first - today's build differs from v18's by 12,330 B. The shim maps the
+SWEETXNU payload and jumps to the kernel; a broken new shim explains
+"kernel era: runs (USB dies, fastboot gone) but panel never updates" for
+v19..v21ctl in one stroke. Fix with zero rebuilds: `out/xnu-gz-v22d.img` =
+byte-splice of v18's old sec1 (slot-padded, ks field fixed) onto v20b's
+payload (0146+0147 kernel, pump ON, replay=64, midosc=1, no fbconhalt).
+Expect: boot text + MIDO REPLAY lines + premap verdict. If it draws, bisect
+shim/shim.c between the 12-09 build and today (the Image diff starts at
+0x835); note the CI workflow's dxb edits (arm64-only libfirehose_kernel,
+-mcpu pin, Xcode 16 on macos-15-intel) are NOT involved - the shim is
+built by shim/build.sh, and the CI kernel itself is proven healthy.
+RESULT (same day): v22d drew the FULL boot log - shim theory proven. The
+panel then showed a NEW panic: "Kernel stack memory corruption @
+stack_protector.c:37, caller __stack_chk_fail+0x28", right after
+`MIDO REPLAY: no previous log on SYSTEM`. Cause was 0147 itself:
+mido_sdhci_read_blocks() writes 512 B per block into a 32-byte
+`struct mido_log_header` on the stack - 480 bytes of frame incl. the
+canary smashed, caught at the epilogue. The pump's header write had the
+same class of bug (512 B read from &h: OOB read, stack garbage into the
+header padding on the card), fixed in the same stroke. 0147 v3 (tip
+4c081ec) uses static 512B aligned(8) buffers, verified against
+/opt/build/citree. "no previous log" was correct: no boot had ever let
+the pump reach its first 1 s flush, so the ring did not exist yet; from
+v22d on the pump is live and the next boot's replay should carry this
+boot's tail. `oldshim.py` splices v18's sec1 into any new-pipeline
+image; build_v23.sh = build_v20.sh with names s/v20b/v23/ + oldshim.
+
+### Local compile-check harness (answers "每次改代码自己反复核查")
+`check_patch.py PATCH...`: applies patch files to /opt/build/citree
+(CI ground-truth tree), compiles every touched .c/.m with the CI's OWN
+flag line (build/xnu.obj/DEVELOPMENT_ARM64_SWEET/.CFLAGS, NUL-separated
+records, take the arm64 one) under Linux clang -fsyntax-only, restores
+the tree. Paths rewritten /Users/runner/.../dxb -> /opt/build/citree,
+-arch arm64 -> -target arm64-apple-macos11, version-min and
+trivial-auto-var-init=zero dropped (clang-14), Kernel.framework -I
+dropped (already covered by EXPORT_HDRS). 0147 v3 + a pristine citree
+file both PASS. Limits: clang-14 vs Xcode-16 clang (a flag/wording
+mismatch class we accept), no link step (ld64 stays on CI; local link
+would need Darling ccctools - hours of porting, on the backlog). Since
+an old patch is already baked into citree, verifying OLD patches means
+their own base artifact (ctl-v18 run 48739063985 has the pre-0146
+tree). Deps step now installs only bash/gum when missing (the 08:45Z
+run's 18-min Deps was a stuck runner, not the step: the retry passed
+it in seconds).
 * Expected outcomes: either launchd gets past the header read (pre-map works),
   or the eMMC log names the exact step that failed (lookup/EOF/kr per file).
   Either result is a fact, not a photograph.
@@ -604,3 +714,36 @@ Error prints are ALL rate-limited by counter [0xfffffff007b53c1c] (<1 => silent,
 SR0126 string site 0x73d2a04 is a printf site, not a function entry; no bl/b callers -> skip as v19 target.
 Photo decode keys: same UFAULT@0x1.80000000+0x1f0 => gates closed as before (v19: force pred1/loop-gate globals);
   new abort/EFAULT-at-exec => revert hurt, restore v17; boot past header => win, next fight cache magic/mount.
+
+## v23 round (2026-12-11 pm): 0146 works on device; new wall = dynamic data region
+Photo: `premap: installing 43 files / 51 mappings` -> `premap installed (kr=0x0)`
+-> `check_np -> 0x180000000` -> launchd RUNS -> SIGBUS READ fault at
+`0x225898000` = exactly cache_end (mappings cover 0x180000000..0x225898000,
+replay_premap.py verified 51/51 byte-identical with the on-disk cache: NOTES
+"50 mappings" was wrong, dylddata files carry 4 each; the 0x2000000 holes are
+in Apple's own vector). PC-side forensics (no photo needed): the fault VA ==
+header `dynamicDataOffset` (u64 @0x1F0 = 0xA5898000, dynamicDataMaxSize @0x1F8
+= 0x4000, scan_dyn.py unique hit). dyld-1066 SharedCacheRuntime.cpp:799
+reuseExistingCache() reads `(loadAddress + header.dynamicDataOffset)` the
+instant check_np returns success - the "dyld cache dynamic data" region that
+dyld itself maps (anon rw, `files[numFiles] = { -1, 1, 0 }`) at cache_end when
+it is the mapper. 0146 installed only the 51 FILE mappings; nobody created
+that page -> first strncmp faults. DyldDelegates.cpp:275 reads it too.
+Fix 0148 (0146 delta, bsd/vm/vm_unix.c only): append one synthetic mapping to
+the base file's vector: address sharedRegionStart+dynamicDataOffset, size
+dynamicDataMaxSize, file_offset = codeSignatureOffset - the main file's cs
+tail (0x5c000..0x60000, covered by no cache mapping, exactly 0x4000, EOF-safe
+<= fsz). Contents = cs blob != dynamic magic -> dyld prints "mapped cache does
+not contain dynamic config data" (harmless; results->FSID unread unless
+verbose) and proceeds. Chose cs-tail-from-same-file over device_pager: no new
+object, no rw, no UBC subtleties; reuse path only READS the region.
+Compile check via check_patch.py hit private-header hell (sys/trace.h
+generated, ubc_internal needs whole bsd/sys context): shim farm added but
+vm_unix.c still needs KERNEL_FRAMEWORK_HEADERS fully emulated - parked, CI
+step-6+Build is the verifier for this one; delta is 40 lines reviewed by eye
+(slot reserved before kalloc_type, written between file read and conversion,
+count++ before srfm setup; free count symmetric).
+Expect next boot: dyld proceeds past reuse -> dyld4 processEnvironmentVariables
+-> launchd main. Next walls probably: CS/AMFI (launchd_unsecure_cache=1
+already in cmdline), prebuilt closures path (images array in .42 linkedit is
+mapped), and the iOS16-vs-iOS13 kernel policy deltas.
