@@ -2,10 +2,10 @@ From: jungle <jungle@localhost>
 Subject: [PATCH] mido: replay the previous boot log at startup
 
 diff --git a/bsd/dev/mido_sdhci.c b/bsd/dev/mido_sdhci.c
-index 877dc9b..88963f5 100644
+index 877dc9b..46ebdf2 100644
 --- a/bsd/dev/mido_sdhci.c
 +++ b/bsd/dev/mido_sdhci.c
-@@ -3266,6 +3266,64 @@ struct mido_log_header {
+@@ -3266,6 +3266,70 @@ struct mido_log_header {
  	uint64_t total;
  	uint64_t seq;
  };
@@ -15,12 +15,18 @@ index 877dc9b..88963f5 100644
 + * SDHCI came up.  A silent hang then still shows its last words on the
 + * panel, because fbcon mirrors the console.  Read-only: nothing here
 + * touches the card, so it is safe with the pump enabled or disabled.
++ *
++ * The header is read through a full-block buffer, not a bare struct:
++ * mido_sdhci_read_blocks() writes MIDO_LOG_BLOCK bytes per block, and the
++ * bare-struct version of this code smashed 480 bytes past its own stack
++ * frame and panicked with "Kernel stack memory corruption".
 + */
 +static void
 +mido_log_replay(void)
 +{
-+	struct mido_log_header h;
++	static char hdr[MIDO_LOG_BLOCK] __attribute__((aligned(8)));
 +	static char buf[8192];
++	struct mido_log_header *h = (void *)hdr;
 +	uint64_t base;
 +	uint32_t n = 0, rsize, tail, avail, start, sec, count, i;
 +	char *c;
@@ -30,13 +36,13 @@ index 877dc9b..88963f5 100644
 +		return;
 +	}
 +	base = se.sys_first_block;
-+	if (base == 0 || mido_sdhci_read_blocks(base, 1, &h) != 0 ||
-+	    bcmp(h.magic, "MIDOLOG", 7) != 0 || h.size == 0) {
++	if (base == 0 || mido_sdhci_read_blocks(base, 1, hdr) != 0 ||
++	    bcmp(h->magic, "MIDOLOG", 7) != 0 || h->size == 0) {
 +		printf("MIDO REPLAY: no previous log on SYSTEM\n");
 +		return;
 +	}
-+	rsize = h.size;
-+	avail = (h.total < (uint64_t) rsize) ? (uint32_t) h.total : rsize;
++	rsize = h->size;
++	avail = (h->total < (uint64_t)rsize) ? (uint32_t)h->total : rsize;
 +	tail = n * 128;
 +	if (tail > sizeof(buf) - MIDO_LOG_BLOCK) {
 +		tail = sizeof(buf) - MIDO_LOG_BLOCK;
@@ -44,9 +50,9 @@ index 877dc9b..88963f5 100644
 +	if (tail > avail) {
 +		tail = avail;
 +	}
-+	start = (uint32_t) ((h.total + rsize - tail) % rsize);
++	start = (uint32_t)((h->total + rsize - tail) % rsize);
 +	if (start + tail > rsize) {
-+		tail = rsize - start;     /* clipped at the wrap; newest part kept */
++		tail = rsize - start;	/* clipped at the wrap; newest kept */
 +	}
 +	sec = start / MIDO_LOG_BLOCK;
 +	count = (tail + MIDO_LOG_BLOCK - 1) / MIDO_LOG_BLOCK;
@@ -60,17 +66,45 @@ index 877dc9b..88963f5 100644
 +	}
 +	for (c = buf; c < buf + tail; c++) {
 +		if (*c == '\0') {
-+			*c = ' ';               /* embedded holes must not eat the line */
++			*c = ' ';	/* embedded holes must not eat the line */
 +		}
 +	}
 +	printf("MIDO REPLAY: prev boot seq=%llu total=%llu, last %u bytes follow\n",
-+	    (unsigned long long) h.seq, (unsigned long long) h.total, tail);
-+	printf("%.*s\n", (int) tail, buf);
++	    (unsigned long long)h->seq, (unsigned long long)h->total, tail);
++	printf("%.*s\n", (int)tail, buf);
 +}
  
  extern char *sweet_log_ring_base(void);         /* bsd/dev/sweet_ufs.c */
  extern uint64_t sweet_log_bytes(void);          /* bsd/dev/sweet_ufs.c */
-@@ -3457,6 +3515,7 @@ mido_sdhci_init(void)
+@@ -3318,15 +3382,18 @@ mido_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 		if (!error) {
+-			struct mido_log_header h;
+-
+-			bzero(&h, sizeof(h));
+-			memcpy(h.magic, "MIDOLOG", 8);
+-			h.version = 1;
+-			h.size = MIDO_LOG_RING_SIZE;
+-			h.total = total;
+-			h.seq = ++seq;
+-			error = mido_sdhci_write_log_blocks(base, 1, &h);
++			static char hb[MIDO_LOG_BLOCK]
++			    __attribute__((aligned(8)));
++			struct mido_log_header *h = (void *)hb;
++
++			/* the write reads a full block, so the source must BE one */
++			bzero(hb, sizeof(hb));
++			memcpy(h->magic, "MIDOLOG", 8);
++			h->version = 1;
++			h->size = MIDO_LOG_RING_SIZE;
++			h->total = total;
++			h->seq = ++seq;
++			error = mido_sdhci_write_log_blocks(base, 1, hb);
+ 		}
+ 		if (error) {
+ 			printf("MIDO LOG: write failed (%d), stopping\n", error);
+@@ -3457,6 +3524,7 @@ mido_sdhci_init(void)
  	    se.part, (unsigned long long)se.first_block,
  	    (unsigned long long)(se.nblocks * SDHCI_BLOCK >> 20),
  	    se.writable ? "writable (emmcrw=1)" : "read-only");
