@@ -1,0 +1,338 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 2525c60..46dae3b 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2124,6 +2124,18 @@ shared_region_check_np(
+ 		} else {
+ 			/* retrieve address of its first mapping... */
+ 			kr = vm_shared_region_start_address(shared_region, &start_address, task);
++			/*
++			 * mido 0146: an empty shared region is the answer dyld gets
++			 * before it has mapped a cache.  With midosc=1 we beat dyld
++			 * to it and fill the region in the kernel; one attempt, and
++			 * on any failure nothing has changed.
++			 */
++			if (kr == KERN_INVALID_ADDRESS && mido_sr_premap_enabled() &&
++			    mido_sr_premap_tried == 0) {
++				(void) mido_sr_premap(p, shared_region);
++				kr = vm_shared_region_start_address(shared_region,
++				    &start_address, task);
++			}
+ 			if (kr != KERN_SUCCESS) {
+ 				SHARED_REGION_TRACE_ERROR(("shared_region: %p [%d(%s)] "
+ 				    "check_np(0x%llx) "
+@@ -2170,6 +2182,10 @@ shared_region_check_np(
+ 		vm_shared_region_deallocate(shared_region);
+ 	} else {
+ 		/* no shared region ! */
++		if (mido_sr_np_null_prints++ < 8) {
++			printf("MIDO SR: check_np from %s: task has no shared region\n",
++			    p->p_comm);
++		}
+ 		error = EINVAL;
+ 	}
+ 
+@@ -2245,6 +2261,280 @@ mido_sr_slide(void)
+ 	return mido_sr_slide_forced;
+ }
+ 
++/*
++ * mido 0146: fill the shared region from the on-disk dyld shared cache
++ * in the kernel, before dyld is asked to do it.
++ *
++ * The stock bootstrap is: the kernel creates an empty shared region at
++ * exec time, and dyld, running for the very first time inside the very
++ * first process, calls _shared_region_map_and_slide_2_np() with file
++ * descriptors for the cache files; the kernel then maps those files
++ * into the region.  That whole scheme trusts the dyld side to reach the
++ * syscall.  Every boot of this port dies the same way - launchd takes a
++ * SIGBUS on the shared-cache header at the region base - with or without
++ * check_np forced to succeed, so that dyld-driven path is not something
++ * we can currently rely on.
++ *
++ * This hook runs from _shared_region_check_np() instead: the same first
++ * syscall dyld makes, but the work happens entirely in the kernel.  It
++ * looks the cache files up by name, reads their headers (Apple's
++ * dyld_cache_format v13 layout: mapping array, and the split-cache
++ * subcache entries with their ".NN"/".dylddata"/".dyldlinkedit" file
++ * suffixes), and hands the kernel the very mapping vector dyld would
++ * have built: one mapping entry per dyld_cache_mapping_info, slide 0,
++ * no slide info, straight into vm_shared_region_map_file() - the same
++ * routine that serves syscall 536.  The 0123/0125/0126 "map the cache
++ * unslid" design is untouched; only the supplier changes from dyld to
++ * the kernel.
++ *
++ * If anything fails we return quietly and the old path runs untouched:
++ * check_np reports its normal error and dyld may still attempt 536.
++ * One attempt per boot, made by the first process that looks.
++ *
++ * Enabled with the midosc=1 boot-arg.
++ */
++#define MIDO_SC_PATH     "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
++#define MIDO_SC_HDR_SZ   0x400
++#define MIDO_SC_O_MAPARR 0x10          /* u32 mappingOffset       */
++#define MIDO_SC_O_MAPCNT 0x14          /* u32 mappingCount        */
++#define MIDO_SC_O_SUBARR 0x188         /* u32 subCacheArrayOffset */
++#define MIDO_SC_O_SUBCNT 0x18C         /* u32 subCacheArrayCount  */
++#define MIDO_SC_MAP_SZ   32            /* sizeof dyld_cache_mapping_info */
++#define MIDO_SC_SUB_SZ   56            /* sizeof dyld_subcache_entry     */
++#define MIDO_SC_MAX_FILES    64
++#define MIDO_SC_MAX_MAPPINGS 256
++
++static int mido_sr_premap_wanted = -1;
++static int mido_sr_premap_tried = 0;
++static int mido_sr_np_null_prints = 0;
++
++static int
++mido_sr_premap_enabled(void)
++{
++	if (mido_sr_premap_wanted < 0) {
++		int on = 0;
++		PE_parse_boot_argn("midosc", &on, sizeof(on));
++		mido_sr_premap_wanted = on ? 1 : 0;
++	}
++	return mido_sr_premap_wanted;
++}
++
++static errno_t
++mido_sr_read(struct vnode *vp, void *buf, int len, off_t off)
++{
++	int resid = 0;
++	int error;
++
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, len, off, UIO_SYSSPACE,
++	    IO_NODELOCKED, vfs_context_ucred(vfs_context_current()), &resid,
++	    current_proc());
++	if (error == 0 && resid != 0) {
++		error = EIO;            /* short read: file smaller than header */
++	}
++	return error;
++}
++
++/* unaligned little-endian fetch (the arm64 kernel is LE anyway) */
++static uint32_t
++mido_sc_u32(const char *b, int off)
++{
++	uint32_t v;
++	bcopy(b + off, &v, 4);
++	return v;
++}
++
++static uint64_t
++mido_sc_u64(const char *b, int off)
++{
++	uint64_t v;
++	bcopy(b + off, &v, 8);
++	return v;
++}
++
++static int
++mido_sr_premap(struct proc *p, struct vm_shared_region *shared_region)
++{
++	struct vnode                         *vps[MIDO_SC_MAX_FILES];
++	uint32_t                              map_off[MIDO_SC_MAX_FILES];
++	uint32_t                              map_cnt[MIDO_SC_MAX_FILES];
++	struct _sr_file_mappings              *srfm = NULL;
++	struct shared_file_mapping_slide_np   *maps = NULL;
++	char                                 *hdr = NULL, *arr = NULL;
++	char                                  path[256];
++	kern_return_t                         kr;
++	uint32_t                              sub_off, sub_cnt;
++	int                                   nfiles = 0, total_maps = 0, midx = 0;
++	int                                   i, j, error;
++
++	mido_sr_premap_tried = 1;       /* one attempt per boot, whatever happens */
++
++	hdr = kalloc_data(MIDO_SC_HDR_SZ, Z_WAITOK | Z_ZERO);
++	arr = kalloc_data(MIDO_SC_MAP_SZ * MIDO_SC_MAX_MAPPINGS, Z_WAITOK | Z_ZERO);
++
++	error = vnode_lookup(MIDO_SC_PATH, 0, &vps[nfiles], vfs_context_current());
++	if (error != 0) {
++		printf("MIDO SR: vnode_lookup(%s) failed %d\n",
++		    MIDO_SC_PATH, error);
++		goto out_free;
++	}
++	error = mido_sr_read(vps[nfiles], hdr, MIDO_SC_HDR_SZ, 0);
++	if (error != 0 || strncmp(hdr, "dyld_v1", 7) != 0) {
++		printf("MIDO SR: premap: base cache unreadable (err=%d)\n", error);
++		error = EIO;
++		goto out_drop;
++	}
++	map_off[nfiles] = mido_sc_u32(hdr, MIDO_SC_O_MAPARR);
++	map_cnt[nfiles] = mido_sc_u32(hdr, MIDO_SC_O_MAPCNT);
++	sub_off = mido_sc_u32(hdr, MIDO_SC_O_SUBARR);
++	sub_cnt = mido_sc_u32(hdr, MIDO_SC_O_SUBCNT);
++	total_maps += (int)map_cnt[nfiles];
++	nfiles++;
++	printf("MIDO SR: premap: base cache %u mappings + %u subcaches\n",
++	    map_cnt[0], sub_cnt);
++
++	if (map_cnt[0] > MIDO_SC_MAX_MAPPINGS || sub_cnt > MIDO_SC_MAX_FILES - 1) {
++		printf("MIDO SR: premap: cache too big (maps=%u subs=%u)\n",
++		    map_cnt[0], sub_cnt);
++		error = E2BIG;
++		goto out_drop;
++	}
++
++	/* every split-cache file, by the exact suffix its entry stores */
++	for (i = 0; i < (int)sub_cnt; i++) {
++		char sub[MIDO_SC_SUB_SZ];
++		char suffix[33];
++
++		error = mido_sr_read(vps[0], sub, MIDO_SC_SUB_SZ,
++		    (off_t)sub_off + (off_t)i * MIDO_SC_SUB_SZ);
++		if (error != 0) {
++			printf("MIDO SR: premap: subcache entry %d unreadable (%d)\n",
++			    i, error);
++			goto out_drop;
++		}
++		bcopy(sub + 24, suffix, 32);
++		suffix[32] = 0;
++		if (suffix[0] != '.' || nfiles >= MIDO_SC_MAX_FILES) {
++			printf("MIDO SR: premap: subcache entry %d bad suffix\n", i);
++			error = EINVAL;
++			goto out_drop;
++		}
++		snprintf(path, sizeof(path), "%s%s", MIDO_SC_PATH, suffix);
++		error = vnode_lookup(path, 0, &vps[nfiles], vfs_context_current());
++		if (error != 0) {
++			printf("MIDO SR: premap: vnode_lookup(%s) failed %d\n",
++			    path, error);
++			goto out_drop;
++		}
++		error = mido_sr_read(vps[nfiles], hdr, MIDO_SC_HDR_SZ, 0);
++		if (error != 0 || strncmp(hdr, "dyld_v1", 7) != 0) {
++			printf("MIDO SR: premap: %s unreadable\n", path);
++			error = EIO;
++			goto out_drop;
++		}
++		map_off[nfiles] = mido_sc_u32(hdr, MIDO_SC_O_MAPARR);
++		map_cnt[nfiles] = mido_sc_u32(hdr, MIDO_SC_O_MAPCNT);
++		if ((int)map_cnt[nfiles] > MIDO_SC_MAX_MAPPINGS - total_maps) {
++			printf("MIDO SR: premap: too many mappings (subcache %d)\n", i);
++			error = E2BIG;
++			goto out_drop;
++		}
++		total_maps += (int)map_cnt[nfiles];
++		nfiles++;
++	}
++
++	maps = kalloc_type(struct shared_file_mapping_slide_np, total_maps,
++	    Z_WAITOK | Z_ZERO);
++	srfm = kalloc_type(struct _sr_file_mappings, nfiles, Z_WAITOK | Z_ZERO);
++
++	midx = 0;
++	for (i = 0; i < nfiles; i++) {
++		struct shared_file_mapping_slide_np *fm;
++		off_t fsz;
++		int   base = midx;
++
++		if (map_cnt[i] != 0) {
++			error = mido_sr_read(vps[i], arr,
++			    (int)map_cnt[i] * MIDO_SC_MAP_SZ, (off_t)map_off[i]);
++			if (error != 0) {
++				printf("MIDO SR: premap: file %d mapping array unreadable\n", i);
++				error = EIO;
++				goto out_drop;
++			}
++		}
++		for (j = 0; j < (int)map_cnt[i]; j++) {
++			char *e = arr + (j * MIDO_SC_MAP_SZ);
++			fm = &maps[midx];
++			fm->sms_address     = mido_sc_u64(e, 0);
++			fm->sms_size        = mido_sc_u64(e, 8);
++			fm->sms_file_offset = mido_sc_u64(e, 16);
++			fm->sms_slide_size  = 0;
++			fm->sms_slide_start = 0;
++			fm->sms_max_prot    = mido_sc_u32(e, 24) & ~VM_PROT_SLIDE;
++			fm->sms_init_prot   = mido_sc_u32(e, 28);
++			if (fm->sms_size == 0) {
++				printf("MIDO SR: premap: file %d map %d has zero size\n", i, j);
++				error = EINVAL;
++				goto out_drop;
++			}
++			midx++;
++		}
++
++		error = vnode_size(vps[i], &fsz, vfs_context_current());
++		if (error != 0) {
++			printf("MIDO SR: premap: file %d vnode_size failed %d\n", i, error);
++			goto out_drop;
++		}
++		for (j = 0; j < (int)map_cnt[i]; j++) {
++			if (maps[base + j].sms_file_offset +
++			    (off_t)maps[base + j].sms_size > fsz) {
++				printf("MIDO SR: premap: file %d map %d runs past EOF\n", i, j);
++				error = EINVAL;
++				goto out_drop;
++			}
++		}
++
++		srfm[i].fd             = 0;
++		srfm[i].mappings_count = map_cnt[i];
++		srfm[i].mappings       = &maps[base];
++		srfm[i].slide          = 0;
++		srfm[i].fp             = NULL;
++		srfm[i].vp             = vps[i];
++		srfm[i].file_size      = fsz;
++		srfm[i].file_control   = ubc_getobject(vps[i], UBC_HOLDOBJECT);
++		if (srfm[i].file_control == MEMORY_OBJECT_CONTROL_NULL) {
++			printf("MIDO SR: premap: file %d has no UBC object\n", i);
++			error = EINVAL;
++			goto out_drop;
++		}
++	}
++
++	printf("MIDO SR: premap: installing %d files / %d mappings, unslid\n",
++	    nfiles, midx);
++	kr = vm_shared_region_map_file(shared_region, nfiles, srfm);
++	printf("MIDO SR: premap %s (kr=0x%x)\n",
++	    (kr == KERN_SUCCESS) ? "installed" : "failed", kr);
++	if (kr == KERN_SUCCESS && (p->p_flag & P_NOSHLIB) != 0) {
++		OSBitAndAtomic(~((uint32_t)P_NOSHLIB), &p->p_flag);
++	}
++	error = (kr == KERN_SUCCESS) ? 0 : EINVAL;
++
++out_drop:
++	for (i = 0; i < nfiles; i++) {
++		(void)vnode_put(vps[i]);
++	}
++out_free:
++	if (maps != NULL) {
++		kfree_type(struct shared_file_mapping_slide_np, total_maps, maps);
++	}
++	if (srfm != NULL) {
++		kfree_type(struct _sr_file_mappings, nfiles, srfm);
++	}
++	kfree_data(arr, MIDO_SC_MAP_SZ * MIDO_SC_MAX_MAPPINGS);
++	kfree_data(hdr, MIDO_SC_HDR_SZ);
++	return error;
++}
++
++
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -2278,6 +2568,8 @@ shared_region_map_and_slide_setup(
+ 		("shared_region: %p [%d(%s)] -> map\n",
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+ 		proc_getpid(p), p->p_comm));
++	printf("MIDO SR: 536 from %s: %u files %u mappings\n",
++	    p->p_comm, files_count, mappings_count);
+ 
+ 	if (files_count > _SR_FILE_MAPPINGS_MAX_FILES) {
+ 		error = E2BIG;
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 48cdbf8..3446782 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -2580,6 +2580,9 @@ done:
+ 		vm_shared_region_set(task, shared_region);
+ 	} else {
+ 		/* drop our reference since we're not using it */
++		printf("MIDO SRE: enter(task=%p root=%p cpu=<%d,%d> 64bit=%d) failed kr=0x%x\n",
++		    (void *)VM_KERNEL_ADDRPERM(task), (void *)VM_KERNEL_ADDRPERM(fsroot),
++		    cpu, cpu_subtype, is_64bit, kr);
+ 		vm_shared_region_deallocate(shared_region);
+ 		vm_shared_region_set(task, NULL);
+ 	}

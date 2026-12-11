@@ -309,6 +309,14 @@ jobs:
           cp xnu/patches-mido/0143-*.patch dxb/patches/ 2>/dev/null || true
           cp xnu/patches-mido/0144-*.patch dxb/patches/ 2>/dev/null || true
           cp xnu/patches-mido/0145-*.patch dxb/patches/ 2>/dev/null || true
+          # 0146-* makes the kernel fill the shared region itself, from
+          # check_np, by reading the split-cache headers off the root volume and
+          # calling vm_shared_region_map_file() directly (one attempt, gated on
+          # boot-arg midosc=1, falls back to dyld's own 536 on any failure).  It
+          # also puts unconditional prints on the three shared-region decision
+          # points that were silent in every photo so far: enter()'s failure
+          # path, check_np's "no shared region" answer, and arrival at 536.
+          cp xnu/patches-mido/0146-*.patch dxb/patches/ 2>/dev/null || true
           # The ARMv8.0 baseline lives in xnu/patches/0004-*, which is the patch
           # that creates MACHINE_FLAGS_ARM64_SWEET in the first place.  Doing it
           # here with a later patch did not work: dxb only warns when a patch

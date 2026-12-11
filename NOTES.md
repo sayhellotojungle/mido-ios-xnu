@@ -486,3 +486,96 @@ What it took today (in order): 0058 HID services (Apple IOHIDFamily-1915 user cl
      cpu_init, before arm_vm_init.
   5. panic hook at top of panic_trap_to_debugger: va_copy + _doprnt(fmt, &copy, sweet_early_putc, 16).
   Verify with tools/xnu-cc.py (compile+symbols) and patch-order simulation before the single CI run.
+
+## ROOT CAUSE (rewritten 2026-12-11 from the real dyld-1066.10 + xnu-8796 sources; supersedes the disasm-only version)
+
+Provenance closed first: main tip `e17ac958` == ci-latest `BUILT_FROM` == the
+kernel byte-for-byte inside `out/xnu-gz-v13.img` (payload file offset = Mach-O
+offset + 0x3f0). CI recipe: blacktop/darwin-xnu-build@6639065, MACOS_VERSION=13.5
+-> tag `xnu-8796.141.3`. Local tree /opt/build/xnu-8796 applies the whole series
+(shared 90 OK / 3 skipped by design, mido 41 OK / 0094 manual-only), so real C
+patches are authored and `git apply`-verified there.
+
+Mechanism (from source, not offsets):
+* The shared region gets file-backed pages from exactly ONE syscall:
+  536 `_shared_region_map_and_slide_2_np` -> `vm_shared_region_map_file()`.
+  There is no fault-time page pump. (0145 "log-pump" is the console->eMMC
+  logger; 0128/0131/0132 are pure diagnostics.)
+* CORRECTION to the earlier claim "iOS16.3.1 dyld never calls map_and_slide":
+  dyld-1066.10 SharedCacheRuntime.cpp `mapSplitCacheSystemWide()` builds the
+  mapping vector straight from the split-cache headers and calls
+  `__shared_region_map_and_slide_2_np` at SharedCacheRuntime.cpp:903. The
+  shipped dyld.bin has both stubs: 0x643ec=sys294 check_np, 0x64414=sys536,
+  caller 0x38090. So the syscall EXISTS; what we never saw in a photo is
+  whether it was reached and which kernel branch failed - every kernel-side
+  failure branch upstream of the ERROR traces is silent or scrolled away.
+* CacheFinder order in iOS16 dyld: `DYLD_SHARED_CACHE_DIR` -> libignition
+  (`ignite()` asks the kernel for the cache fd) -> plain
+  `open(IPHONE_DYLD_SHARED_CACHE_DIR)`. We run `ignition_level=1` and have no
+  kernel ignition, so dyld falls through to the plain open - which works.
+* Reuse path (`reuseExistingCache`): check_np returns a base; dyld validates the
+  magic at that address, reads dynamicDataOffset (a missing dynamic-data magic
+  only logs "mapped cache does not contain dynamic config data"), and reuses.
+  So a kernel that has ALREADY mapped the cache makes check_np succeed and dyld
+  never needs 536 at all.
+* v17/v18 forced check_np SUCCESS was still right to reject: forcing success
+  while the region is an empty shell tells dyld "already mapped", it reads the
+  header of nothing, SIGBUS. The force must come with real file-backed pages.
+* Region geometry is fine: `SHARED_REGION_SIZE_ARM64 = 0x100000000` (4 GB);
+  the shipped cache spans 0x180000000..0x225898000 and FITS. No bounds check
+  in `vm_shared_region_map_file()` rejects it.
+
+On-disk cache ground truth (cache_r2, verified with Apple's own
+dyld_cache_format.h): main `dyld_shared_cache_arm64` (393 KiB, 1 mapping
+0x180000000+0x5c000), 42 subcache entries at 0x2a0b0 (56-byte
+`dyld_subcache_entry`, suffixes ".01"..".42" plus ".dylddata"/".dyldlinkedit"),
+50 file mappings total, prots 0x5/0x3/0x1, no VM_PROT_SLIDE or ZF bits.
+
+## v19 (this round: 0146 kernel pre-map + log visibility)
+
+* `xnu/patches-mido/0146-mido-kernel-shared-cache-premap.patch` (in-tree,
+  `git apply`-verified as a clean increment against the fully-patched tree):
+  1. `mido_sr_premap()` in bsd/vm/vm_unix.c, called ONCE from
+     `shared_region_check_np()` when `vm_shared_region_start_address()` says
+     the region is empty and boot-arg `midosc=1` is set: vnode_lookups the 43
+     cache files by name, reads their headers (mapping array + subcache
+     suffixes), builds the same `_sr_file_mappings` vector dyld's 536 would
+     build (slide 0, VM_PROT_SLIDE stripped, EOF-checked), and calls
+     `vm_shared_region_map_file()` - the same routine that serves 536 - then
+     retries start_address. On any failure the tree is unchanged and dyld's
+     own 536 path is untouched.
+  2. Unconditional prints at the three formerly-silent decision points:
+     `vm_shared_region_enter()` failure path ("MIDO SRE"), check_np's
+     "task has no shared region" answer, and arrival at 536
+     ("MIDO SR: 536 from %s: %u files %u mappings").
+* 0145 (console pump rewrite) stays TRUNCATED/corrupt at line 78 and is skipped
+  by CI - harmless: the 0143 threaded log pump is what is actually in the tree,
+  and it only needs `mido_log=0` REMOVED from the boot line to run. Console
+  then lands in the SYSTEM partition ring (sectors 1..8192,
+  tools/mido-log-pull.py). 0120's `fbconhalt=PANIC` freezes the panel and
+  replays the ring, so the last screen before a panic is photographable.
+* v19 boot line = v18 minus `mido_log=0`, plus `midosc=1 fbconhalt=PANIC`.
+* CI runs from the fork `sayhellotojungle/mido-ios-xnu` (the machine's GitHub
+  credential has pull-only rights on `Caiyutaojing0721/mido-ios-xnu`); kernel is
+  fetched from the fork's `ci-latest` branch, no artifact login needed.
+* Expected outcomes: either launchd gets past the header read (pre-map works),
+  or the eMMC log names the exact step that failed (lookup/EOF/kr per file).
+  Either result is a fact, not a photograph.
+
+## v18 (RAM-boot experiment: re-arm exec-hook gates)
+Base: v13 + check_np forced-success (same 16B stub @0xfffffff007863d6c as v17)
+      + P1 revert 0x865b64 -> 34002080 (cbz w0,+0x408) + P2 revert 0x865f7c -> 34000160 (cbz w0,+0xe8).
+      True originals read from xnu-gz-v3.img (earlier note values 34002040/60010034 were wrong).
+Image: out/xnu-gz-v18.img md5 b20fab9bee8946078044979054c4c76c, diff=20B vs v13.
+Exec-hook (0x865a00..0x866900) = shared_region_map_and_slide-style server; iOS16 dyld never calls it
+(cold-map fn has zero callers), it runs from the exec shim. Gate map (all VAs):
+  pred1  @0x773b650: return global[0xfffffff0071a0920]!=0   (gates P1 branch AND mapping-loop entry @0x8660fc cbz->0x865aa8)
+  pred2  @0x77932b0: (w0 & ~cfg[0xfffffff0071a2ca8&0xfff|..]) mask test; P2=cbz decides whether
+         setup bl 0x74f2a40 (prot-normalize, args vp,&info@sp+0xe0,x28) runs before loop; both paths reach 0x865fa8.
+  loop gate: ldr w8,[0xfffffff008059000+1812]; cbz -> 0x8660c4 (skips vm_remap loop at 0x866000: bl 0x74c31d0 per entry)
+  entry loop @0x866128: count [x25+4], table [x25+8] stride 0x30, skip if [e+44] bit4, vm_map_enter-ish bl 0x7811e20(vp, sz, addr)
+  tail: bl 0x74c9c40(vp,&sp+0xd8,x28) then bl 0x780e210(vp,1) -> [x25+48] (pager object)
+Error prints are ALL rate-limited by counter [0xfffffff007b53c1c] (<1 => silent, mido_log=0). => silent error paths.
+SR0126 string site 0x73d2a04 is a printf site, not a function entry; no bl/b callers -> skip as v19 target.
+Photo decode keys: same UFAULT@0x1.80000000+0x1f0 => gates closed as before (v19: force pred1/loop-gate globals);
+  new abort/EFAULT-at-exec => revert hurt, restore v17; boot past header => win, next fight cache magic/mount.
